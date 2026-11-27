@@ -1,6 +1,6 @@
 # RI wastewater → Slack
 
-Every Tuesday, Thursday and Saturday morning, posts CDC's official COVID-19 wastewater activity level for the Field's Point plant (Providence) to Slack, with whether masks are required (High and above).
+Every Tuesday, Thursday and Saturday morning, posts the COVID-19 wastewater activity level for the Field's Point plant (Providence) to Slack, with whether masks are required (High and above). RIDOH publishes concentrations but not a per-plant level, so the bot estimates the level using CDC's method and RIDOH's thresholds.
 
 ## Setup
 
@@ -12,4 +12,4 @@ Every Tuesday, Thursday and Saturday morning, posts CDC's official COVID-19 wast
 ## Changing things
 
 - Days or time: the `cron` line in the workflow (times are UTC; `2,4,6` = Tue, Thu, Sat).
-- Circle colors, or which levels require masks: the `LEVELS` table near the top of `wastewater_bot.py`.
+- Circle colors, thresholds, or which levels require masks: the `LEVELS` table near the top of `wastewater_bot.py`.
