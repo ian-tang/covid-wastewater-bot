@@ -1,123 +1,169 @@
 #!/usr/bin/env python3
 """Post the Field's Point (Providence) COVID-19 wastewater activity level to Slack.
 
-RIDOH's sheet gives weekly virus concentrations for each plant but no per-plant
-activity level, so this estimates one the way CDC does: compare this week's
-concentration to the plant's 24-month baseline, then apply RIDOH's thresholds.
-Uses only the Python standard library.
+Reads RIDOH's official per-plant activity level from its public Power BI
+dashboard by replaying the request the dashboard itself makes. If RIDOH
+rebuilds the dashboard, the request may stop working; the bot then fails
+(and GitHub emails you) instead of posting a guess.
 
 Environment variables:
   SLACK_WEBHOOK_URL  Slack incoming webhook. If missing, the message is printed instead.
 """
-import csv
-import io
 import json
-import math
 import os
-import statistics
+import re
 import sys
 import urllib.request
+import uuid
 from datetime import date, datetime
 
-SHEET_ID = "11V0JArSliGkhbHULYS1G22tSvIdJwqYpuxWdbMLnRJU"
-FACILITY_GID = "1927225614"  # the "Concentration by Facility" tab
-SHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid={FACILITY_GID}"
-PATHOGEN = "SARS-CoV-2"
+POWERBI_URL = "https://wabi-us-gov-virginia-api.analysis.usgovcloudapi.net/public/reports/querydata?synchronous=true"
+RESOURCE_KEY = "0c92f480-5c1c-4acb-b3ff-71c037c5a52b"   # public key from the dashboard link
+DATASET_ID = "7aacfec1-99b5-4234-8311-5ead31654d9e"
+REPORT_ID = "8d8ea714-b024-413c-ab96-43a2b1054f36"
+VISUAL_ID = "694dd3e35828d9aae62c"
+MODEL_ID = 1816336
+FACILITY = "'Field''s Point (Providence, North Providence, etc.)'"
+PATHOGEN = "'SARS-CoV-2'"
 
-# RIDOH's SARS-CoV-2 thresholds: (upper limit, level, circle, masks required).
-LEVELS = [
-    (2.6, "Very Low", "🟢", False),
-    (4.9, "Low", "🟡", False),
-    (7.9, "Moderate", "🟠", False),
-    (11.6, "High", "🔴", True),
-    (math.inf, "Very High", "🟣", True),
-]
-BASELINE_DAYS = 730    # 24 months
-MIN_WEEKS = 8          # too little history to set a baseline below this
-STALE_AFTER_DAYS = 21  # add a note if the newest data is older than this
+STALE_AFTER_DAYS = 21  # add a note if the dashboard's week is older than this
 
-
-def is_fields_point(name):
-    n = name.lower().replace("’", "'")
-    return "field" in n and "point" in n
+# Level -> (circle, masks required). Masks are required at High and above.
+LEVELS = {
+    "Very Low": ("🟢", False),
+    "Low": ("🟡", False),
+    "Moderate": ("🟠", False),
+    "High": ("🔴", True),
+    "Very High": ("🟣", True),
+}
 
 
-def week_end(week):
-    """'11/10/2024-11/16/2024' -> the Saturday that ends the week."""
-    return datetime.strptime(week.split("-")[-1].strip(), "%m/%d/%Y").date()
+def build_payload():
+    """The same query the dashboard sends to show Field's Point's COVID level."""
+    def measure(prop):
+        return {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": prop},
+                "Name": f"Site Information.{prop}"}
+
+    def where(source, prop, value):
+        return {"Condition": {"In": {
+            "Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": source}}, "Property": prop}}],
+            "Values": [[{"Literal": {"Value": value}}]]}}}
+
+    commands = {"Commands": [{"SemanticQueryDataShapeCommand": {
+        "Query": {
+            "Version": 2,
+            "From": [
+                {"Name": "s", "Entity": "Site Information", "Type": 0},
+                {"Name": "f", "Entity": "Facility Crosswalk", "Type": 0},
+                {"Name": "s1", "Entity": "Statewide WVALs", "Type": 0},
+            ],
+            "Select": [
+                measure("WVAL_COVID_NewSite_DidNotReport_Text"),
+                measure("WVAL_COVID_Transparent_background_no_data"),
+                measure("AltText_COVID_WVAL_Level"),
+            ],
+            "Where": [where("f", "Display Name", FACILITY), where("s1", "Pathogen", PATHOGEN)],
+        },
+        "Binding": {"Primary": {"Groupings": [{"Projections": [0, 1, 2]}]}, "Version": 1},
+        "ExecutionMetricsKind": 1,
+    }}]}
+
+    return {
+        "version": "1.0.0",
+        "queries": [{
+            "Query": commands,
+            "CacheKey": json.dumps(commands, separators=(",", ":")),
+            "QueryId": "",
+            "ApplicationContext": {"DatasetId": DATASET_ID,
+                                   "Sources": [{"ReportId": REPORT_ID, "VisualId": VISUAL_ID}]},
+        }],
+        "cancelQueries": [],
+        "modelId": MODEL_ID,
+    }
 
 
-def fetch_rows():
-    """Return [(week_end_date, concentration)] for Field's Point COVID, oldest first."""
-    req = urllib.request.Request(SHEET_URL, headers={"User-Agent": "ri-wastewater-slack-bot"})
+def fetch_dashboard():
+    req = urllib.request.Request(
+        POWERBI_URL,
+        data=json.dumps(build_payload()).encode("utf-8"),
+        headers={
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json;charset=UTF-8",
+            "Origin": "https://app.powerbigov.us",
+            "Referer": "https://app.powerbigov.us/",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+            "X-PowerBI-ResourceKey": RESOURCE_KEY,
+            "ActivityId": str(uuid.uuid4()),
+            "RequestId": str(uuid.uuid4()),
+        },
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=60) as resp:
-        rows = list(csv.reader(io.StringIO(resp.read().decode("utf-8-sig"))))
+        return json.loads(resp.read().decode("utf-8"))
 
-    for i, row in enumerate(rows):
-        if row and row[0].strip().lower() == "week":
-            header = [c.strip().lower() for c in row]
-            body = rows[i + 1:]
-            break
-    else:
-        raise ValueError("Couldn't find the sheet's header row; the layout may have changed.")
 
-    def col(test, label):
-        for i, h in enumerate(header):
-            if test(h):
-                return i
-        raise ValueError(f"Couldn't find the {label} column; the layout may have changed.")
+def all_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from all_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from all_strings(v)
 
-    c_week = col(lambda h: h == "week", "Week")
-    c_path = col(lambda h: "pathogen" in h, "Pathogen")
-    c_fac = col(lambda h: "facility" in h or "wwtf" in h, "Facility")
-    c_conc = col(lambda h: h.startswith("wastewater concentration"), "Wastewater Concentration")
 
-    found = {}
-    for row in body:
-        row = [c.strip() for c in row] + [""] * len(header)
-        if row[c_path] != PATHOGEN or not is_fields_point(row[c_fac]):
-            continue
-        try:
-            end = week_end(row[c_week])
-            conc = float(row[c_conc].replace(",", ""))
-        except ValueError:
-            continue  # blank week or unexpected text
-        if conc > 0:
-            found[end] = conc
+LEVEL_PATTERN = "|".join(sorted(LEVELS, key=len, reverse=True))  # "Very High" before "High"
+# The dashboard's text looks like: "The COVID-19 wastewater viral activity level for
+# Field's Point (...) for the week of 11/15/2026-11/21/2026 is High"
+SENTENCE = re.compile(
+    rf"activity level for .*?Field.s Point.*?week of (?P<start>\d{{1,2}}/\d{{1,2}}/\d{{4}})\s*-\s*"
+    rf"(?P<end>\d{{1,2}}/\d{{1,2}}/\d{{4}}) is (?P<level>{LEVEL_PATTERN})\b",
+    re.IGNORECASE,
+)
+
+
+def find_level(response):
+    """Return (level, week_end_date or None) from the dashboard's response."""
+    data = [r.get("result", {}).get("data", {}).get("dsr") for r in response.get("results", [])]
+    strings = [s for s in all_strings(data) if s.strip()]
+    print("Values returned by the dashboard:", strings)
+
+    # Normal case: the dashboard's sentence naming the plant, the week and the level.
+    for s in strings:
+        m = SENTENCE.search(s)
+        if m:
+            level = next(name for name in LEVELS if name.lower() == m["level"].lower())
+            return level, datetime.strptime(m["end"], "%m/%d/%Y").date()
+
+    # Fallback: a bare level word somewhere in the returned values.
+    found = set()
+    for s in strings:
+        rest = s
+        for name in sorted(LEVELS, key=len, reverse=True):
+            if re.search(rf"\b{name}\b", rest, re.IGNORECASE):
+                found.add(name)
+                rest = re.sub(rf"\b{name}\b", "", rest, flags=re.IGNORECASE)
+    if len(found) == 1:
+        return found.pop(), None
     if not found:
-        raise ValueError("No Field's Point SARS-CoV-2 concentrations found in the sheet.")
-    return sorted(found.items())
+        raise ValueError("The dashboard returned no activity level for Field's Point (it may not "
+                         "have reported this week, or the dashboard changed). Values: "
+                         + json.dumps(strings)[:1500])
+    raise ValueError(f"The dashboard returned more than one level {sorted(found)}; not posting. "
+                     "Values: " + json.dumps(strings)[:1500])
 
 
-def activity_level(rows):
-    """CDC's method: e ** (standard deviations above the 10th-percentile baseline of log concentrations)."""
-    latest_end, current = rows[-1]
-    window = [c for end, c in rows if (latest_end - end).days < BASELINE_DAYS]
-    if len(window) < MIN_WEEKS:
-        raise ValueError(f"Only {len(window)} weeks of data; need {MIN_WEEKS} to set a baseline.")
-
-    logs = sorted(math.log10(c) for c in window)
-    pos = (len(logs) - 1) * 0.10
-    lo, hi = math.floor(pos), math.ceil(pos)
-    baseline = logs[lo] + (logs[hi] - logs[lo]) * (pos - lo)
-    sd = statistics.stdev(logs)
-    if sd == 0:
-        raise ValueError("Concentrations haven't varied, so no level can be calculated.")
-
-    wval = math.exp((math.log10(current) - baseline) / sd)
-    return next(level for level in LEVELS if wval <= level[0]), wval
-
-
-def build_message(rows):
-    (_, name, circle, masks), _ = activity_level(rows)
-    latest_end = rows[-1][0]
+def build_message(level, week_end=None):
+    circle, masks = LEVELS[level]
     lines = [
         "*Providence wastewater: COVID-19*",
-        f"Activity level: {name} {circle}",
+        f"Activity level: {level} {circle}",
         f"Masks: {'Required' if masks else 'Not required'}",
     ]
-    if (date.today() - latest_end).days > STALE_AFTER_DAYS:
-        lines.append(f"_No new RIDOH data since the week ending {latest_end:%b} {latest_end.day}._")
+    if week_end and (date.today() - week_end).days > STALE_AFTER_DAYS:
+        lines.append(f"_No new RIDOH data since the week ending {week_end:%b} {week_end.day}._")
     return "\n".join(lines)
 
 
@@ -130,10 +176,10 @@ def post_to_slack(webhook, text):
 
 
 def main():
-    rows = fetch_rows()
-    message = build_message(rows)
-    (_, name, _, _), wval = activity_level(rows)
-    print(f"Week ending {rows[-1][0]}: {name} (WVAL {wval:.2f})")
+    level, week_end = find_level(fetch_dashboard())
+    message = build_message(level, week_end)
+    print(f"Field's Point COVID level from RIDOH's dashboard: {level}"
+          + (f" (week ending {week_end})" if week_end else ""))
 
     webhook = os.environ.get("SLACK_WEBHOOK_URL")
     if not webhook:
