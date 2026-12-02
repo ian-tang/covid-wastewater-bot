@@ -2,7 +2,7 @@ name: RI wastewater to Slack
 
 on:
   schedule:
-    - cron: "0 14 * * 2,4,6"  # Tue, Thu, Sat at 14:00 UTC (9am EST / 10am EDT)
+    - cron: "21 14 * * 2,4,6"  # Tue, Thu, Sat at 14:00 UTC (9am EST / 10am EDT)
   workflow_dispatch:           # adds a "Run workflow" button for manual runs
 
 jobs:
