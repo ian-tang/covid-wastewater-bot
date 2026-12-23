@@ -4,7 +4,8 @@
 Reads RIDOH's official per-plant activity level from its public Power BI
 dashboard by replaying the request the dashboard itself makes. If RIDOH
 rebuilds the dashboard, the request may stop working; the bot then fails
-(and GitHub emails you) instead of posting a guess.
+(and GitHub emails you) instead of posting a guess. If the dashboard has no
+activity level (no new data), the bot posts that error message to Slack.
 
 Environment variables:
   SLACK_WEBHOOK_URL  Slack incoming webhook. If missing, the message is printed instead.
@@ -124,6 +125,10 @@ SENTENCE = re.compile(
 )
 
 
+class NoDataError(ValueError):
+    """The dashboard returned no activity level (no new data or a changed dashboard)."""
+
+
 def find_level(response):
     """Return (level, week_end_date or None) from the dashboard's response."""
     data = [r.get("result", {}).get("data", {}).get("dsr") for r in response.get("results", [])]
@@ -148,9 +153,9 @@ def find_level(response):
     if len(found) == 1:
         return found.pop(), None
     if not found:
-        raise ValueError("The dashboard returned no activity level for Field's Point (it may not "
-                         "have reported this week, or the dashboard changed). Values: "
-                         + json.dumps(strings)[:1500])
+        raise NoDataError("The dashboard returned no activity level for Field's Point (it may not "
+                          "have reported this week, or the dashboard changed). Values: "
+                          + json.dumps(strings)[:1500])
     raise ValueError(f"The dashboard returned more than one level {sorted(found)}; not posting. "
                      "Values: " + json.dumps(strings)[:1500])
 
@@ -176,12 +181,23 @@ def post_to_slack(webhook, text):
 
 
 def main():
-    level, week_end = find_level(fetch_dashboard())
+    webhook = os.environ.get("SLACK_WEBHOOK_URL")
+    try:
+        level, week_end = find_level(fetch_dashboard())
+    except NoDataError as e:
+        message = f"*Providence wastewater: COVID-19*\nNo new data from RIDOH's dashboard.\n{e}"
+        if not webhook:
+            print("\nNo SLACK_WEBHOOK_URL set, so here's the message instead:\n")
+            print(message)
+            return
+        post_to_slack(webhook, message)
+        print("Posted no-data notice.")
+        return
+
     message = build_message(level, week_end)
     print(f"Field's Point COVID level from RIDOH's dashboard: {level}"
           + (f" (week ending {week_end})" if week_end else ""))
 
-    webhook = os.environ.get("SLACK_WEBHOOK_URL")
     if not webhook:
         print("\nNo SLACK_WEBHOOK_URL set, so here's the message instead:\n")
         print(message)
