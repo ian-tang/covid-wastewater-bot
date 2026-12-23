@@ -154,8 +154,7 @@ def find_level(response):
         return found.pop(), None
     if not found:
         raise NoDataError("The dashboard returned no activity level for Field's Point (it may not "
-                          "have reported this week, or the dashboard changed). Values: "
-                          + json.dumps(strings)[:1500])
+                          "have reported this week, or the dashboard changed).")
     raise ValueError(f"The dashboard returned more than one level {sorted(found)}; not posting. "
                      "Values: " + json.dumps(strings)[:1500])
 
